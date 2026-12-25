@@ -44,12 +44,16 @@ mod sync;
 mod video;
 mod wire;
 
-use std::convert::Infallible;
+use std::collections::HashMap;
 use std::ffi::OsString;
+use std::fs;
 use std::num::NonZeroUsize;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitCode, ExitStatus};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use disk::{Inspection, LocalState, Pending};
 
@@ -281,7 +285,7 @@ impl Bootstrapper {
         Ok(VerifyReport { version: ver_cur.version, checked: items.len(), problems })
     }
 
-    /// Replace this process with
+    /// Run
     /// `$WINE .zwift-bootstrap/ZwiftLauncher.exe ZwiftApp.exe --launcher_version=1.2.0 EXTRA...`,
     /// working dir = install dir. The stub starts the game as its child. Prefers
     /// `ZwiftAppDev.exe` when present. `ble_socket`: where `ble::serve` listens, passed to
@@ -301,7 +305,7 @@ impl Bootstrapper {
         login: &Login,
         extra: &[OsString],
         on_event: &mut dyn FnMut(Event),
-    ) -> Result<Infallible, Error> {
+    ) -> Result<ExitCode, Error> {
         let manifest = match self.layout.load_local() {
             LocalState::Empty { reason, .. } => return Err(self.not_installed(reason)),
             LocalState::Installed { ver_cur, .. } if ver_cur.version == Version::ZERO => {
@@ -333,15 +337,39 @@ impl Bootstrapper {
         if let Some(socket) = ble_socket {
             command.env(BLE_SOCKET_ENV, socket);
         }
-        let error = command
+        command
             .arg(stub)
             .arg(exe)
             .arg(format!("--launcher_version={LAUNCHER_VERSION}"))
             .args(extra)
             .env("WINEPREFIX", &wine.prefix)
             .current_dir(&self.layout.install)
-            .exec();
-        Err(Error::Io { path: PathBuf::from(&wine.command), source: error })
+            .process_group(0);
+
+        STOP_SIGNAL.store(0, Ordering::Relaxed);
+        install_stop_signals();
+        let pending = STOP_SIGNAL.load(Ordering::Relaxed);
+        if pending != 0 {
+            return Ok(ExitCode::from((128 + pending) as u8));
+        }
+
+        // Wine double-forks processes that get a new Windows process group (and calls
+        // setsid in the grandchild), so the game is not a Unix child of the Wine process
+        // we spawn. As a subreaper, orphaned game processes are reparented to us and can
+        // be found and killed.
+        unsafe {
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+        }
+
+        let mut child = command.spawn().map_err(|source| Error::Io {
+            path: PathBuf::from(&wine.command),
+            source,
+        })?;
+        let pgid = child.id() as i32;
+        run_wine(&mut child, pgid).map_err(|source| Error::Io {
+            path: PathBuf::from(&wine.command),
+            source,
+        })
     }
 
     /// Windows loads DLLs from the application dir first. A sync deletes only files that a
@@ -378,6 +406,148 @@ impl Bootstrapper {
 
     fn not_installed(&self, reason: String) -> Error {
         Error::NotInstalled { dir: self.layout.install.clone(), reason }
+    }
+}
+
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn note_stop_signal(signal: libc::c_int) {
+    STOP_SIGNAL.store(signal, Ordering::Relaxed);
+}
+
+fn install_stop_signals() {
+    unsafe {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(signal, note_stop_signal as *const () as libc::sighandler_t);
+        }
+    }
+}
+
+fn exit_code(status: ExitStatus) -> ExitCode {
+    if let Some(code) = status.code() {
+        return ExitCode::from(code as u8);
+    }
+    ExitCode::from((128 + status.signal().unwrap_or(0)) as u8)
+}
+
+fn stop_group(pgid: i32) {
+    unsafe {
+        libc::kill(-pgid, libc::SIGTERM);
+    }
+}
+
+fn group_alive(pgid: i32) -> bool {
+    unsafe { libc::kill(-pgid, 0) == 0 }
+}
+
+fn proc_children() -> HashMap<i32, Vec<i32>> {
+    let mut children = HashMap::new();
+    let okay = fs::read_dir("/proc");
+    if okay.is_err() {
+        return children;
+    }
+    for entry in okay.into_iter().flatten().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else {
+            continue;
+        };
+        let status = format!("/proc/{pid}/status");
+        let Ok(text) = fs::read_to_string(status) else {
+            continue;
+        };
+        let Some(parent) = text.lines().find_map(|line| {
+            line.strip_prefix("PPid:").and_then(|value| value.trim().parse::<i32>().ok())
+        }) else {
+            continue;
+        };
+        children.entry(parent).or_insert_with(Vec::new).push(pid);
+    }
+    children
+}
+
+fn descendants(root: i32) -> Vec<i32> {
+    let children = proc_children();
+    let mut pids = vec![root];
+    let mut next = 0;
+    while next < pids.len() {
+        if let Some(kids) = children.get(&pids[next]) {
+            pids.extend(kids.iter().copied());
+        }
+        next += 1;
+    }
+    pids
+}
+
+fn process_alive(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return true;
+    };
+    !status.lines().any(|line| line.starts_with("State:") && line.contains("(zombie)"))
+}
+
+fn signal_pids(pids: &[i32], signal: i32) {
+    for &pid in pids {
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, signal);
+            }
+        }
+    }
+}
+
+fn run_wine(child: &mut Child, pgid: i32) -> std::io::Result<ExitCode> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(exit_code(status));
+        }
+
+        let signal = STOP_SIGNAL.load(Ordering::Relaxed);
+        if signal != 0 {
+            // Wine calls setsid() and double-forks for processes that get a new Windows
+            // process group, so the game can leave our process group and the direct Wine
+            // child. As a subreaper, it is reparented to us. Collect all descendants of
+            // this process before the direct Wine process dies, then kill the tree and
+            // the group.
+            let self_pid = std::process::id() as i32;
+            let pids: Vec<i32> = descendants(self_pid)
+                .into_iter()
+                .filter(|&pid| pid != self_pid)
+                .collect();
+            stop_group(pgid);
+            signal_pids(&pids, libc::SIGTERM);
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut status = None;
+            while Instant::now() < deadline {
+                if status.is_none() {
+                    status = child.try_wait()?;
+                }
+                if !group_alive(pgid) && !pids.iter().any(|&pid| process_alive(pid)) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            if group_alive(pgid) {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+            for &pid in &pids {
+                if process_alive(pid) {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+            if status.is_none() {
+                let _ = child.wait();
+            }
+            return Ok(ExitCode::from((128 + signal) as u8));
+        }
+
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

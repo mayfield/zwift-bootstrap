@@ -278,6 +278,72 @@ fn launch_keeps_a_wineprefix_from_the_environment() {
 }
 
 #[test]
+fn launch_sigint_kills_wine_descendants() {
+    let cdn = FakeCdn::start(Release { version: "1.0.1", files: &[("ZwiftApp.exe", b"")] });
+    let dirs = binary_dirs();
+    binary(&dirs, &["install", "--base-url", &cdn.base_url]).output().unwrap();
+
+    let wine_pidfile = dirs.root.path().join("fake-wine.pid");
+    let child_pidfile = dirs.root.path().join("fake-wine-child.pid");
+    let wine = dirs.root.path().join("wine-signal");
+    fs::write(
+        &wine,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'wine-11.20 (Staging)'; exit; fi\n\
+             printf '%s\\n' \"$$\" > '{}'\n\
+             ( setsid sh -c 'printf \"%s\\n\" \"$$\" > \"$CHILD_PIDFILE\"; exec sleep 30' & )\n\
+             while :; do sleep 1; done\n",
+            wine_pidfile.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wine, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut child = binary(&dirs, &["launch"])
+        .env("WINE", &wine)
+        .env("CHILD_PIDFILE", &child_pidfile)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let read_pid = |path: &Path| -> Option<i32> { fs::read_to_string(path).ok()?.trim().parse().ok() };
+    let wine_pid = loop {
+        if let Some(pid) = read_pid(&wine_pidfile) {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "fake wine did not start");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let child_pid = loop {
+        if let Some(pid) = read_pid(&child_pidfile) {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "detached fake wine child did not start");
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "zwift-bootstrap did not stop after SIGINT");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(130), "{status:?}");
+
+    for (name, pid) in [("wine", wine_pid), ("detached wine child", child_pid)] {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && unsafe { libc::kill(pid, 0) } == 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "{name} {pid} survived SIGINT");
+    }
+}
+
+#[test]
 fn install_window_without_a_display_installs_in_text_mode() {
     let cdn = FakeCdn::start(A);
     let plain = binary(&binary_dirs(), &["install", "--base-url", &cdn.base_url]).output().unwrap();

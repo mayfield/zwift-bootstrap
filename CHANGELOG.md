@@ -4,6 +4,10 @@ All notable changes to zwift-bootstrap are in this file. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- `launch` now catches `SIGINT`, `SIGTERM` and `SIGHUP` and stops Wine and all processes it started, including the game, which Wine double-forks into its own session. It sends `SIGTERM`, then `SIGKILL` after two seconds. Ctrl+C now stops Zwift instead of leaving the game running, and `launch` returns the game's exit status.
+
 ## [0.7.1] - 2026-12-07
 
 ### Changed

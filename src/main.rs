@@ -168,7 +168,7 @@ fn run(command: Command, progress: &mut Progress) -> Result<ExitCode, Error> {
             let login = login(&account)?;
             let ble_socket = start_ble_bridge();
             let on_event = &mut |event| progress.on_event(event);
-            match bootstrapper.launch(&wine, ble_socket.as_deref(), &login, &extra, on_event)? {}
+            bootstrapper.launch(&wine, ble_socket.as_deref(), &login, &extra, on_event)
         }
         Command::Login(account) => {
             let choice = login(&account)?.log_in(&mut |event| progress.on_event(event));
